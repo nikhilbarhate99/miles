@@ -33,6 +33,7 @@ class TrueOnPolicyParallelLayout:
     """Training and rollout topology relevant to true-on-policy parity."""
 
     train_tensor_parallel_size: int
+    train_sequence_parallel: bool
     train_context_parallel_size: int
     train_pipeline_parallel_size: int
     train_expert_model_parallel_size: int
@@ -43,6 +44,10 @@ class TrueOnPolicyParallelLayout:
     @property
     def uses_train_tp(self) -> bool:
         return self.train_tensor_parallel_size > 1
+
+    @property
+    def uses_train_sp(self) -> bool:
+        return self.train_sequence_parallel and self.uses_train_tp
 
     @property
     def uses_ulysses_cp(self) -> bool:
@@ -185,6 +190,7 @@ class TrueOnPolicyConfig:
     model_profile: TrueOnPolicyModelProfile
     train_backend: TrainBackend
     tensor_model_parallel_size: int
+    sequence_parallel: bool
     context_parallel_size: int
     pipeline_model_parallel_size: int
     rollout_num_gpus_per_engine: int
@@ -199,6 +205,7 @@ class TrueOnPolicyConfig:
     def parallel_layout(self) -> TrueOnPolicyParallelLayout:
         return TrueOnPolicyParallelLayout(
             train_tensor_parallel_size=self.tensor_model_parallel_size,
+            train_sequence_parallel=self.sequence_parallel,
             train_context_parallel_size=self.context_parallel_size,
             train_pipeline_parallel_size=self.pipeline_model_parallel_size,
             train_expert_model_parallel_size=self.expert_model_parallel_size,
@@ -239,6 +246,8 @@ class TrueOnPolicyConfig:
             raise ValueError(f"{self.model_profile.family} does not support Ulysses CP true-on-policy")
         if layout.uses_train_pp and "pp" not in self.model_profile.supported_train_layouts:
             raise ValueError(f"{self.model_profile.family} does not support PP true-on-policy")
+        if layout.uses_train_sp and "sp" not in self.model_profile.supported_train_layouts:
+            raise ValueError(f"{self.model_profile.family} does not support SP true-on-policy")
         if layout.uses_train_ep and "ep" not in self.model_profile.supported_train_layouts:
             raise ValueError(f"{self.model_profile.family} does not support EP true-on-policy")
         if layout.uses_train_expert_tp and "expert_tp" not in self.model_profile.supported_train_layouts:
@@ -247,13 +256,15 @@ class TrueOnPolicyConfig:
             raise ValueError(f"{self.model_profile.family} does not support rollout EP true-on-policy")
         if self.sglang_target == "fsdp_tp" and not self.model_profile.supports_tp_invariant:
             raise ValueError(f"{self.model_profile.family} does not support TP-invariant true-on-policy")
-        if self.train_backend == "megatron" and layout.uses_train_tp and layout.uses_train_ep:
-            # TODO: Enable this once true-on-policy supports Megatron sequence parallel
-            # for MoE + tensor-parallel training.
+        if (
+            self.train_backend == "megatron"
+            and layout.uses_train_tp
+            and layout.uses_train_ep
+            and not layout.uses_train_sp
+        ):
             raise ValueError(
-                "Megatron MoE true-on-policy does not support train TP with EP yet. "
-                "Megatron requires sequence parallel for MoE + tensor-parallel training, "
-                "and the current true-on-policy path intentionally disables sequence parallel."
+                "Megatron MoE true-on-policy requires sequence parallel when train TP and EP "
+                "are both enabled."
             )
         self._validate_megatron_train_topology()
 
@@ -377,6 +388,7 @@ def build_true_on_policy_config(args: Any) -> TrueOnPolicyConfig | None:
         model_profile=profile,
         train_backend=args.train_backend,
         tensor_model_parallel_size=_get_required_int(args, "tensor_model_parallel_size"),
+        sequence_parallel=bool(getattr(args, "use_sequence_parallel", False)),
         context_parallel_size=_get_required_int(args, "context_parallel_size"),
         pipeline_model_parallel_size=_get_required_int(args, "pipeline_model_parallel_size"),
         expert_model_parallel_size=_get_optional_int(args, "expert_model_parallel_size", 1),

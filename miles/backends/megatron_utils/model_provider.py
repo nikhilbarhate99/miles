@@ -13,6 +13,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_local_spec,
     get_gpt_layer_with_transformer_engine_spec,
 )
+from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.spec_utils import import_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import core_transformer_config_from_args
@@ -21,6 +22,30 @@ from miles.utils.misc import load_function
 from miles.utils.replay_base import routing_replay_manager
 
 logger = logging.getLogger(__name__)
+
+
+def _bridge_true_on_policy_decoder_block_spec(
+    config: TransformerConfig,
+    vp_stage: int | None = None,
+):
+    return get_gpt_decoder_block_spec(
+        config,
+        use_transformer_engine=False,
+        vp_stage=vp_stage,
+    )
+
+
+def _copy_bridge_provider_arg(
+    provider,
+    args: argparse.Namespace,
+    arg_name: str,
+    provider_name: str | None = None,
+):
+    provider_name = provider_name or arg_name
+    if hasattr(args, arg_name) and hasattr(provider, provider_name):
+        value = getattr(args, arg_name)
+        if value is not None:
+            setattr(provider, provider_name, value)
 
 
 # Adapt from https://github.com/volcengine/verl/blob/c3b20575d2bc815fcccd84bddb4c0401fc4b632b/verl/models/llama/megatron/layers/parallel_linear.py#L82
@@ -92,24 +117,38 @@ def get_model_provider_func(
         bridge = AutoBridge.from_hf_pretrained(args.hf_checkpoint, trust_remote_code=True)
         provider = bridge.to_megatron_provider(load_weights=False)
         # TODO: we should not manually set this...
-        provider.tensor_model_parallel_size = args.tensor_model_parallel_size
-        provider.pipeline_model_parallel_size = args.pipeline_model_parallel_size
-        provider.expert_model_parallel_size = args.expert_model_parallel_size
-        provider.expert_tensor_parallel_size = args.expert_tensor_parallel_size
-        provider.sequence_parallel = args.sequence_parallel
-        provider.context_parallel_size = args.context_parallel_size
-        provider.attention_softmax_in_fp32 = args.attention_softmax_in_fp32
-        provider.variable_seq_lengths = args.variable_seq_lengths
-        if hasattr(args, "moe_token_dispatcher_type"):
-            provider.moe_token_dispatcher_type = args.moe_token_dispatcher_type
-        if getattr(args, "decoder_first_pipeline_num_layers", None) is not None:
-            provider.num_layers_in_first_pipeline_stage = args.decoder_first_pipeline_num_layers
-        if getattr(args, "decoder_last_pipeline_num_layers", None) is not None:
-            provider.num_layers_in_last_pipeline_stage = args.decoder_last_pipeline_num_layers
-        if getattr(args, "moe_router_bias_update_rate", None) is not None:
-            provider.moe_router_bias_update_rate = args.moe_router_bias_update_rate
-        if getattr(args, "moe_aux_loss_coeff", None) is not None:
-            provider.moe_aux_loss_coeff = args.moe_aux_loss_coeff
+        for name in (
+            "tensor_model_parallel_size",
+            "pipeline_model_parallel_size",
+            "expert_model_parallel_size",
+            "expert_tensor_parallel_size",
+            "sequence_parallel",
+            "context_parallel_size",
+            "attention_softmax_in_fp32",
+            "attention_backend",
+            "variable_seq_lengths",
+            "moe_token_dispatcher_type",
+            "moe_router_bias_update_rate",
+            "moe_aux_loss_coeff",
+            "moe_permute_fusion",
+            "batch_invariant_mode",
+            "apply_rope_fusion",
+            "use_cpu_initialization",
+        ):
+            _copy_bridge_provider_arg(provider, args, name)
+        _copy_bridge_provider_arg(
+            provider, args, "decoder_first_pipeline_num_layers", "num_layers_in_first_pipeline_stage"
+        )
+        _copy_bridge_provider_arg(
+            provider, args, "decoder_last_pipeline_num_layers", "num_layers_in_last_pipeline_stage"
+        )
+        _copy_bridge_provider_arg(provider, args, "bias_swiglu_fusion", "bias_activation_fusion")
+        if getattr(args, "true_on_policy_contract", None) is not None:
+            provider.transformer_impl = "local"
+            provider.true_on_policy_contract = args.true_on_policy_contract
+            if isinstance(provider.attention_backend, str):
+                provider.attention_backend = AttnBackend[provider.attention_backend]
+            provider.transformer_layer_spec = _bridge_true_on_policy_decoder_block_spec
         provider.finalize()
 
         def wrapped_bridge_provider(

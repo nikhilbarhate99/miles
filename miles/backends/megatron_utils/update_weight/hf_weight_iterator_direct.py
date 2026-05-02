@@ -1,6 +1,7 @@
 import dataclasses
 from argparse import Namespace
 from collections.abc import Sequence
+from functools import lru_cache
 
 import torch
 import torch.distributed as dist
@@ -87,16 +88,20 @@ def _get_megatron_full_params(
     # broadcast params across ep ranks
     if ep_size > 1:
         handles = []
+        ep_group = mpu.get_expert_model_parallel_group()
+        ep_group_ranks = dist.get_process_group_ranks(ep_group)
+        pp_group_ranks_by_rank = _get_pp_group_ranks_by_rank() if pp_size > 1 else None
         for info, param in zip(megatron_local_param_infos, params, strict=False):
             if ".experts." in info.name:
-                src_rank = (
-                    info.src_rank
-                    if info.src_rank in dist.get_process_group_ranks(mpu.get_expert_model_parallel_group())
-                    else rank
+                src_rank = _resolve_expert_broadcast_src_rank(
+                    info.src_rank,
+                    ep_group_ranks,
+                    pp_group_ranks_by_rank,
+                    fallback_rank=rank,
                 )
                 handles.append(
                     torch.distributed.broadcast(
-                        param, src=src_rank, group=mpu.get_expert_model_parallel_group(), async_op=True
+                        param, src=src_rank, group=ep_group, async_op=True
                     )
                 )
         for handle in handles:
@@ -111,6 +116,41 @@ def _get_megatron_full_params(
     gathered_params = all_gather_params_async(args, list(zip(megatron_local_param_infos, params, strict=False)))
 
     return gathered_params
+
+
+@lru_cache(maxsize=1)
+def _get_pp_group_ranks_by_rank() -> tuple[tuple[int, ...], ...]:
+    local_pp_group = tuple(dist.get_process_group_ranks(mpu.get_pipeline_model_parallel_group()))
+    pp_groups_by_rank: list[tuple[int, ...] | None] = [None] * dist.get_world_size()
+    dist.all_gather_object(
+        pp_groups_by_rank,
+        local_pp_group,
+        group=get_gloo_group(),
+    )
+    return tuple(tuple(group) for group in pp_groups_by_rank if group is not None)
+
+
+def _resolve_expert_broadcast_src_rank(
+    src_rank: int,
+    ep_group_ranks: Sequence[int],
+    pp_group_ranks_by_rank: Sequence[Sequence[int]] | None,
+    *,
+    fallback_rank: int,
+) -> int:
+    if src_rank in ep_group_ranks:
+        return src_rank
+    if pp_group_ranks_by_rank is None:
+        return fallback_rank
+
+    src_pp_group = set(pp_group_ranks_by_rank[src_rank])
+    candidates = sorted(set(ep_group_ranks).intersection(src_pp_group))
+    if len(candidates) != 1:
+        raise RuntimeError(
+            "Could not resolve expert weight broadcast source for PP+EP weight sync: "
+            f"src_rank={src_rank}, ep_group_ranks={list(ep_group_ranks)}, "
+            f"src_pp_group={sorted(src_pp_group)}, candidates={candidates}."
+        )
+    return candidates[0]
 
 
 def _get_megatron_local_param_info_buckets(args: Namespace, model: Sequence[torch.nn.Module]) -> list[list[ParamInfo]]:

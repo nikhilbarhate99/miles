@@ -540,6 +540,36 @@ def finalize_model_grads_with_empty_cache(*args, **kwargs):
     free, total = torch.cuda.mem_get_info(device)
     if free / total < 0.1:
         clear_memory()
+    if os.environ.get("MILES_DEBUG_PP_RESIDUAL_CARRIER") == "1" and args:
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        model = args[0]
+        bad_grads = []
+        for model_chunk in model:
+            for name, param in model_chunk.named_parameters():
+                grad = param.grad
+                if grad is None:
+                    continue
+                grad_f = grad.detach().float()
+                finite = torch.isfinite(grad_f)
+                if bool(finite.all().item()):
+                    continue
+                bad_grads.append(
+                    (
+                        name,
+                        tuple(grad.shape),
+                        str(grad.dtype),
+                        int(torch.isnan(grad_f).sum().item()),
+                        int(torch.isinf(grad_f).sum().item()),
+                    )
+                )
+                if len(bad_grads) >= 20:
+                    break
+            if len(bad_grads) >= 20:
+                break
+        print(
+            f"[PP_BACKWARD_CARRIER] rank={rank} nonfinite_param_grads={bad_grads}",
+            flush=True,
+        )
     return finalize_model_grads(*args, **kwargs)
 
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -48,6 +49,8 @@ def _version_allowed(weight_version: int | str | None) -> bool:
 
 
 def _family(name: str) -> str | None:
+    if name.startswith("__load__."):
+        name = name.removeprefix("__load__.")
     if name in {
         "module.module.embedding.word_embeddings.weight",
         "model.embed_tokens.weight",
@@ -64,6 +67,28 @@ def _family(name: str) -> str | None:
         return "final_layernorm"
     if ".mlp.router." in name or ".mlp.gate.weight" in name:
         return "moe_router"
+    if ".input_layernorm.weight" in name or ".linear_qkv.layer_norm_weight" in name:
+        return "input_layernorm"
+    if (
+        ".post_attention_layernorm.weight" in name
+        or ".pre_mlp_layernorm.weight" in name
+        or ".linear_fc1.layer_norm_weight" in name
+    ):
+        return "post_attention_layernorm"
+    if ".self_attn.q_proj.weight" in name:
+        return "attn_q_proj"
+    if ".self_attn.k_proj.weight" in name:
+        return "attn_k_proj"
+    if ".self_attn.v_proj.weight" in name:
+        return "attn_v_proj"
+    if ".self_attention.linear_qkv.weight" in name:
+        return "attn_qkv"
+    if ".self_attn.o_proj.weight" in name or ".self_attention.linear_proj.weight" in name:
+        return "attn_o_proj"
+    if ".self_attn.q_norm.weight" in name or ".self_attention.q_layernorm.weight" in name:
+        return "attn_q_norm"
+    if ".self_attn.k_norm.weight" in name or ".self_attention.k_layernorm.weight" in name:
+        return "attn_k_norm"
     if ".mlp.experts." in name and (
         ".linear_fc1." in name or ".gate_proj." in name or ".up_proj." in name or ".gate_up_proj" in name
     ):
@@ -71,6 +96,66 @@ def _family(name: str) -> str | None:
     if ".mlp.experts." in name and (".linear_fc2." in name or ".down_proj." in name):
         return "moe_expert_fc2"
     return None
+
+
+def _save_names() -> bool:
+    value = os.environ.get("MILES_WEIGHT_AUDIT_SAVE_NAMES", "")
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _layer_id(name: str) -> int | None:
+    for pattern in (
+        r"(?:^|\.)model\.layers\.(\d+)\.",
+        r"(?:^|\.)decoder\.layers\.(\d+)\.",
+    ):
+        match = re.search(pattern, name)
+        if match is not None:
+            return int(match.group(1))
+    return None
+
+
+def _name_summary(names: Sequence[str]) -> dict[str, object]:
+    sorted_names = sorted(names)
+    family_counts: dict[str, int] = {}
+    layer_counts: dict[int, int] = {}
+    duplicate_counts: dict[str, int] = {}
+    seen_counts: dict[str, int] = {}
+
+    for name in names:
+        family = _family(name) or "other"
+        family_counts[family] = family_counts.get(family, 0) + 1
+
+        layer_id = _layer_id(name)
+        if layer_id is not None:
+            layer_counts[layer_id] = layer_counts.get(layer_id, 0) + 1
+
+        seen_counts[name] = seen_counts.get(name, 0) + 1
+
+    for name, count in seen_counts.items():
+        if count > 1:
+            duplicate_counts[name] = count
+
+    layer_ids = sorted(layer_counts)
+    expected_layers = list(range(layer_ids[0], layer_ids[-1] + 1)) if layer_ids else []
+    missing_layers = [layer_id for layer_id in expected_layers if layer_id not in layer_counts]
+
+    summary: dict[str, object] = {
+        "name_count": len(names),
+        "unique_name_count": len(seen_counts),
+        "duplicate_count": sum(count - 1 for count in seen_counts.values()),
+        "duplicate_names": dict(sorted(duplicate_counts.items())[:20]),
+        "family_counts": dict(sorted(family_counts.items())),
+        "layer_ids": layer_ids,
+        "layer_min": layer_ids[0] if layer_ids else None,
+        "layer_max": layer_ids[-1] if layer_ids else None,
+        "missing_layers_in_range": missing_layers,
+        "layer_counts": {str(k): layer_counts[k] for k in layer_ids},
+        "first_names": sorted_names[:20],
+        "last_names": sorted_names[-20:],
+    }
+    if _save_names():
+        summary["names"] = sorted_names
+    return summary
 
 
 def _selected_names(names: Sequence[str]) -> list[str]:
@@ -145,10 +230,12 @@ def write_weight_audit(
         return
 
     items = list(tensors.items()) if isinstance(tensors, Mapping) else list(tensors)
-    sel = _selected_names([name for name, _ in items])
+    names = [name for name, _ in items]
+    sel = _selected_names(names)
     tensor_by_name = {name: tensor for name, tensor in items}
     selected = {name: _tensor_stats(tensor_by_name[name]) for name in sel if name in tensor_by_name}
-    if not selected:
+    name_summary = _name_summary(names)
+    if not selected and name_summary["name_count"] == 0:
         return
 
     rank = dist.get_rank() if dist.is_initialized() else 0
@@ -161,6 +248,7 @@ def write_weight_audit(
         "stage": stage,
         "weight_version": version,
         "rank": rank,
+        "name_summary": name_summary,
         "selected": selected,
     }
     if dist.is_initialized():

@@ -213,6 +213,15 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help="The method to convert megatron weights to hugging face weights for SGLang.",
             )
             parser.add_argument(
+                "--megatron-to-hf-weight-sync-mode",
+                choices=["raw", "bridge"],
+                default=None,
+                help=(
+                    "The Megatron-to-HF conversion path used only for online SGLang "
+                    "weight sync. Defaults to --megatron-to-hf-mode."
+                ),
+            )
+            parser.add_argument(
                 "--extra-high-precision-layers-hf",
                 type=str,
                 nargs="*",
@@ -1968,6 +1977,9 @@ def miles_validate_args(args):
             )
 
     # TODO: During loading, we need to set the start_rollout_id here.
+    if args.megatron_to_hf_weight_sync_mode is None:
+        args.megatron_to_hf_weight_sync_mode = args.megatron_to_hf_mode
+
     if args.megatron_to_hf_mode == "bridge":
         if args.load is None:
             args.load = args.ref_load or args.hf_checkpoint
