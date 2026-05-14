@@ -157,6 +157,15 @@ MODEL_REGISTRY: dict[str, ModelConfig] = {
         assistant_text_threshold=1.0,
         tool_call_failure_mode="append_tool",
     ),
+    "deepseekv32-tool-user": ModelConfig(
+        model_name="deepseek-ai/DeepSeek-V3.2",
+        reasoning_parser="deepseek-v3",
+        tool_call_parser="deepseekv32",
+        tito_model="deepseekv32",
+        allowed_append_roles=("tool", "user"),
+        tp_size=8,
+        cycles=2,
+    ),
 }
 
 # Default CI sweep. ``SESSION_TEST_MODEL_FAMILY`` (single family) overrides
