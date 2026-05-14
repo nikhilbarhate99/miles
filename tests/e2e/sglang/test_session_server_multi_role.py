@@ -157,14 +157,26 @@ MODEL_REGISTRY: dict[str, ModelConfig] = {
         assistant_text_threshold=1.0,
         tool_call_failure_mode="append_tool",
     ),
-    "deepseekv32-tool-user": ModelConfig(
+    "deepseekv32-tool": ModelConfig(
+        # DeepSeek V3.2 (~671B). Only the ``{tool}`` surface is registered:
+        # the encoder (HF encoding_dsv32) gates assistant thinking blocks on
+        # ``index > last_user_idx``, so appending a new ``user`` strips prior
+        # thinking and breaks append-only — see DeepSeekV32TITOTokenizer.
+        #
+        # tool_call_failure_mode="rollback": V3.2's encoder also hard-asserts
+        # that any ``tool`` role MUST follow an assistant with non-empty
+        # ``tool_calls`` (encoding_dsv32.py:222 "No tool calls but found tool
+        # output"), so APPEND_TOOL would 500 the session server.  ROLLBACK
+        # pops the offending assistant and re-inferences — universal across
+        # strict templates.
         model_name="deepseek-ai/DeepSeek-V3.2",
         reasoning_parser="deepseek-v3",
         tool_call_parser="deepseekv32",
         tito_model="deepseekv32",
-        allowed_append_roles=("tool", "user"),
+        allowed_append_roles=("tool",),
         tp_size=8,
         cycles=2,
+        tool_call_failure_mode="rollback",
     ),
 }
 
