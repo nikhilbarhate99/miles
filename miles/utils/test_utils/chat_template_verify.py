@@ -480,8 +480,22 @@ def verify_append_only_via_tito_instance(
         while prefix_ids and prefix_ids[-1] in trailing:
             prefix_ids = prefix_ids[:-1]
         merged_ids = tito.merge_tokens(prefix_msgs, full_msgs, prefix_ids, tools=tools)
-        merged_text = tokenizer.decode(merged_ids)
 
+        # Token-id-level equality is the strictest invariant: TITO's merged
+        # sequence must match what tokenizing the full reference text would
+        # produce. This is byte-perfect and survives SentencePiece-style
+        # tokenizers (e.g. DeepSeek V3.2) whose ``decode`` normalizes U+2581
+        # word boundaries and BOS literal, breaking the decode-vs-render
+        # string comparison even though the underlying tokens are correct.
+        reference_ids = tokenizer.encode(full_text, add_special_tokens=False)
+        while reference_ids and reference_ids[-1] in trailing:
+            reference_ids = reference_ids[:-1]
+        if merged_ids == reference_ids:
+            return VerifyResult(case_name=case_name, passed=True)
+
+        # Fall back to the decoded-text comparison for the readable diff
+        # path when the IDs themselves diverge.
+        merged_text = tokenizer.decode(merged_ids)
         if merged_text == full_text:
             return VerifyResult(case_name=case_name, passed=True)
 
